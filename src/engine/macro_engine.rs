@@ -335,6 +335,16 @@ fn send_key_sequence(
             platform::precise_sleep(ikd as f64);
         }
 
+        // Never inject while the user physically holds Super: the key would
+        // combine with it into a compositor shortcut (Mod+T = new terminal,
+        // Mod+Q = close window, Mod+1..9 = workspace). This is the moment she
+        // tabs out, before focus has moved, so the focus gate below is still
+        // open. Applies to background macros too — same uinput device.
+        if platform::compositor_modifier_held() {
+            log::debug!("[macro] key {} dropped: Super held", key);
+            continue;
+        }
+
         // The macro's background flag is AUTHORITATIVE:
         // - background=true  → always inject globally via uinput
         // - background=false → uinput only if game is foreground, else DROP

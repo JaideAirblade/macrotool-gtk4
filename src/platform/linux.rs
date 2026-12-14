@@ -812,6 +812,28 @@ static CACHED_FOCUSED_PID: AtomicU32 = AtomicU32::new(0);
 ///               or empty `_NET_ACTIVE_WINDOW` under Umbriel.
 ///   None      — Umbriel is not running / socket unreachable / timed out.
 fn umbriel_foreground_pid() -> Option<u32> {
+    let reply = umbriel_request(b"{\"cmd\":\"focused-window\"}\n")?;
+    let pid = parse_umbriel_focused_window(&reply)?;
+    if pid == 0 {
+        return Some(0);
+    }
+    // `focused-window` falls back to the workspace's remembered window
+    // while a layer surface (Alt+Tab window switcher, launcher, shell
+    // popup) holds the keyboard, so it keeps naming the game even though
+    // the game is not receiving keys. Ask which layer holds the keyboard;
+    // if one does, the game is NOT the input target. If the layers query
+    // itself fails, trust the focused-window answer (same as before).
+    match umbriel_request(b"{\"cmd\":\"layers\"}\n") {
+        Some(layers) if umbriel_layer_holds_keyboard(&layers) => Some(0),
+        _ => Some(pid),
+    }
+}
+
+/// One request/reply exchange on Umbriel's IPC socket. The reply is a single
+/// newline-terminated JSON line; stop at the newline instead of waiting for
+/// EOF. No fork; 100 ms timeouts so a wedged compositor cannot stall the
+/// detector tick. `None` when Umbriel is absent or the exchange fails.
+fn umbriel_request(request: &[u8]) -> Option<Vec<u8>> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
@@ -825,12 +847,10 @@ fn umbriel_foreground_pid() -> Option<u32> {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-    if let Err(e) = stream.write_all(b"{\"cmd\":\"focused-window\"}\n") {
+    if let Err(e) = stream.write_all(request) {
         log::debug!("[linux] umbriel: write failed: {}", e);
         return None;
     }
-    // The reply is a single newline-terminated JSON line; stop at the
-    // newline instead of waiting for EOF.
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -838,7 +858,7 @@ fn umbriel_foreground_pid() -> Option<u32> {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.contains(&b'\n') || buf.len() > 256 * 1024 {
+                if buf.contains(&b'\n') || buf.len() > 1024 * 1024 {
                     break;
                 }
             }
@@ -848,7 +868,22 @@ fn umbriel_foreground_pid() -> Option<u32> {
             }
         }
     }
-    parse_umbriel_focused_window(&buf)
+    Some(buf)
+}
+
+/// True when Umbriel's `layers` reply shows a layer surface holding the
+/// keyboard (`"focused": true`). Unparseable replies count as "no".
+fn umbriel_layer_holds_keyboard(reply: &[u8]) -> bool {
+    let line = reply.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    serde_json::from_slice::<serde_json::Value>(line)
+        .ok()
+        .and_then(|j| j.get("ok").and_then(|ok| ok.as_array().cloned()))
+        .map(|layers| {
+            layers
+                .iter()
+                .any(|l| l.get("focused").and_then(|f| f.as_bool()).unwrap_or(false))
+        })
+        .unwrap_or(false)
 }
 
 /// Parse Umbriel's `focused-window` reply. `None` only for an unusable
@@ -1555,6 +1590,21 @@ fn send_mouse(key: &str, up: bool) {
     send_linux_mouse_button(code, up);
 }
 
+/// Physical Super/Meta (KEY_LEFTMETA 125, KEY_RIGHTMETA 126) held right now.
+///
+/// Compositor shortcuts live on Super (UwU/Umbriel: Mod+T and Mod+Return
+/// spawn a terminal, Mod+Q closes, Mod+1..9 switch workspace). An injected
+/// macro key landing while the user holds Super to tab out becomes one of
+/// those chords — a held `t` rotation at a 2 ms delay opened ~50 terminals.
+/// KEY_STATE only tracks physical devices (virtual ones are skipped by the
+/// readers), so our own injection can never latch this on.
+pub fn compositor_modifier_held() -> bool {
+    let ks = KEY_STATE.lock();
+    [125u16, 126u16]
+        .iter()
+        .any(|c| ks.get(c).copied().unwrap_or(false))
+}
+
 pub fn get_async_key_state(vk: i32) -> bool {
     KEY_STATE.lock().get(&(vk as u16)).copied().unwrap_or(false)
 }
@@ -2012,6 +2062,36 @@ mod tests {
             super::parse_umbriel_focused_window(br#"{"ok":{"app_id":"x","pid":-1,"xwayland":true}}"#),
             Some(0)
         );
+    }
+
+    #[test]
+    fn umbriel_layers_idle_shell_does_not_hold_keyboard() {
+        // Captured live on UwU 2026-12-14 (noctalia wallpaper + bar, game
+        // focused): no layer holds the keyboard → gate stays with the game.
+        let reply = br#"{"ok":[{"anchor":["top","bottom","left","right"],"exclusive_zone":-1,"focused":false,"h":1440,"keyboard_interactivity":"none","layer":"background","mapped":true,"namespace":"noctalia-wallpaper","output":"DP-1","pid":1091255,"w":3440,"x":0,"y":0},{"focused":false,"keyboard_interactivity":"none","layer":"top","mapped":true,"namespace":"noctalia-bar-default","pid":1091255}]}
+"#;
+        assert!(!super::umbriel_layer_holds_keyboard(reply));
+    }
+
+    #[test]
+    fn umbriel_layer_with_keyboard_closes_the_gate() {
+        // Alt+Tab window switcher / launcher open: focused-window still
+        // names the game, but the keyboard is on this layer.
+        let reply = br#"{"ok":[{"focused":false,"layer":"top","namespace":"noctalia-bar-default"},{"focused":true,"keyboard_interactivity":"exclusive","layer":"overlay","namespace":"noctalia-window-switcher"}]}"#;
+        assert!(super::umbriel_layer_holds_keyboard(reply));
+        assert!(!super::umbriel_layer_holds_keyboard(b"{\"err\":\"x\"}"));
+        assert!(!super::umbriel_layer_holds_keyboard(b"garbage"));
+    }
+
+    #[test]
+    fn super_held_is_detected_from_physical_key_state() {
+        super::KEY_STATE.lock().insert(125, true);
+        assert!(super::compositor_modifier_held());
+        super::KEY_STATE.lock().insert(125, false);
+        super::KEY_STATE.lock().insert(126, true);
+        assert!(super::compositor_modifier_held());
+        super::KEY_STATE.lock().insert(126, false);
+        assert!(!super::compositor_modifier_held());
     }
 
     #[test]
