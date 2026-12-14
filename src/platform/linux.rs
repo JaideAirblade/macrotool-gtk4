@@ -738,8 +738,19 @@ pub fn get_foreground_window() -> WindowHandle {
 /// game detector calls it every 150ms. A slow Niri IPC round-trip here does
 /// NOT block the input hot path.
 pub fn refresh_foreground_cache() {
-    // Hyprland path first — it is the compositor on UwU and the ONLY
-    // source that can see native-Wayland game windows. A Proton game
+    // Umbriel path first — it is the compositor on UwU since 2026-12-14.
+    // Without it, a native-Wayland Proton game (no X11 window) leaves the
+    // cache at 0 and every non-background macro key is dropped. Some(0) is
+    // terminal (Umbriel alive, nothing focused), same contract as Hyprland.
+    if let Some(pid) = umbriel_foreground_pid() {
+        if pid != CACHED_FOCUSED_PID.load(Ordering::Acquire) {
+            log::debug!("[linux] focus -> {} (umbriel)", pid);
+        }
+        CACHED_FOCUSED_PID.store(pid, Ordering::Release);
+        return;
+    }
+    // Hyprland path — besides Umbriel, the only source that can see
+    // native-Wayland game windows on Hyprland hosts. A Proton game
     // launched with PROTON_ENABLE_WAYLAND=1 has no X11 window at all, so
     // the X11 fallback below returns nothing (or worse, the last-active
     // Xwayland window) and the suppression gate fails closed forever:
@@ -784,6 +795,119 @@ pub fn refresh_foreground_cache() {
 /// `refresh_foreground_cache()` and read by `get_foreground_window() at
 /// every key event. Atomic load makes the hot path lock-free.
 static CACHED_FOCUSED_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Resolve the focused window PID via Umbriel's IPC socket.
+///
+/// Umbriel (noctalia-dev/umbriel) listens on `$UMBRIEL_SOCKET`, by default
+/// `$XDG_RUNTIME_DIR/umbriel-$WAYLAND_DISPLAY.sock`. The protocol is one JSON
+/// object per line: we send `{"cmd":"focused-window"}` and get back either
+/// `{"ok":{...,"pid":N,...}}` or `{"err":"no focused window"}`. No fork, so
+/// this is cheap enough for the 150 ms detector tick.
+///
+/// Returns:
+///   Some(pid) — Umbriel answered with a focused window.
+///   Some(0)   — Umbriel answered, but nothing is focused (or the window is
+///               an X11 client without `_NET_WM_PID`, reported as -1).
+///               TERMINAL: do not fall through to X11, which reports stale
+///               or empty `_NET_ACTIVE_WINDOW` under Umbriel.
+///   None      — Umbriel is not running / socket unreachable / timed out.
+fn umbriel_foreground_pid() -> Option<u32> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let socket = umbriel_socket_path()?;
+    let mut stream = match UnixStream::connect(&socket) {
+        Ok(s) => s,
+        Err(e) => {
+            log::debug!("[linux] umbriel connect failed ({:?}): {}", socket, e);
+            return None;
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+    if let Err(e) = stream.write_all(b"{\"cmd\":\"focused-window\"}\n") {
+        log::debug!("[linux] umbriel: write failed: {}", e);
+        return None;
+    }
+    // The reply is a single newline-terminated JSON line; stop at the
+    // newline instead of waiting for EOF.
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.contains(&b'\n') || buf.len() > 256 * 1024 {
+                    break;
+                }
+            }
+            Err(e) => {
+                log::debug!("[linux] umbriel: read failed: {}", e);
+                return None;
+            }
+        }
+    }
+    parse_umbriel_focused_window(&buf)
+}
+
+/// Parse Umbriel's `focused-window` reply. `None` only for an unusable
+/// (empty / non-JSON) reply; any well-formed answer is terminal.
+fn parse_umbriel_focused_window(reply: &[u8]) -> Option<u32> {
+    let line = reply.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    let json = serde_json::from_slice::<serde_json::Value>(line).ok()?;
+    if let Some(ok) = json.get("ok") {
+        let pid = ok.get("pid").and_then(|p| p.as_i64()).unwrap_or(0);
+        return Some(if pid > 0 && pid <= u32::MAX as i64 { pid as u32 } else { 0 });
+    }
+    if json.get("err").is_some() {
+        return Some(0);
+    }
+    None
+}
+
+/// Locate Umbriel's IPC socket: `$UMBRIEL_SOCKET`, then
+/// `$XDG_RUNTIME_DIR/umbriel-$WAYLAND_DISPLAY.sock`, then the newest
+/// `/run/user/<uid>/umbriel-*.sock`. Only paths that exist are returned.
+fn umbriel_socket_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("UMBRIEL_SOCKET") {
+        if !p.is_empty() {
+            let path = PathBuf::from(p);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::getuid() }));
+    if let Ok(display) = std::env::var("WAYLAND_DISPLAY") {
+        if !display.is_empty() && !display.contains('/') {
+            let path = PathBuf::from(format!("{}/umbriel-{}.sock", runtime_dir, display));
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(&runtime_dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if !(s.starts_with("umbriel-") && s.ends_with(".sock")) {
+            continue;
+        }
+        let path = entry.path();
+        let mtime = match std::fs::metadata(&path).ok().and_then(|m| m.modified().ok()) {
+            Some(t) => t,
+            None => continue,
+        };
+        if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+            best = Some((mtime, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
 
 /// Resolve the focused window PID via Hyprland's IPC socket.
 ///
@@ -1863,6 +1987,37 @@ mod tests {
         remember(&p, "", "", "uinput-device");
         assert!(check(&p, "", "", "uinput-device"));
         assert!(!check(&p, "real-uniq", "", "uinput-device"));
+    }
+
+    // ── Umbriel focus source ───────────────────────────────────────────
+
+    #[test]
+    fn umbriel_parses_real_focused_window_reply() {
+        // Shape captured from the live socket on UwU (umbriel 1.0.0 @ 9c9f77c,
+        // `{"cmd":"focused-window"}`, 2026-12-14) with SEBNS.exe focused as
+        // a native-Wayland Proton window.
+        let reply = br#"{"ok":{"active":true,"app_id":"sebns.exe","content_type":"game","focused":true,"id":"af473d822e4019f0474e3867f6ee0fd7","output":"DP-1","pid":1129967,"title":"Shattered Empire","workspace":"ws-11","xdg_tag":"proton-game","xwayland":false}}
+"#;
+        assert_eq!(super::parse_umbriel_focused_window(reply), Some(1129967));
+    }
+
+    #[test]
+    fn umbriel_no_focus_and_pidless_x11_are_terminal_zero() {
+        assert_eq!(
+            super::parse_umbriel_focused_window(b"{\"err\":\"no focused window\"}\n"),
+            Some(0)
+        );
+        // X11 window without _NET_WM_PID → pid -1 → focus unknown, terminal.
+        assert_eq!(
+            super::parse_umbriel_focused_window(br#"{"ok":{"app_id":"x","pid":-1,"xwayland":true}}"#),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn umbriel_unusable_reply_falls_through() {
+        assert_eq!(super::parse_umbriel_focused_window(b""), None);
+        assert_eq!(super::parse_umbriel_focused_window(b"<<<garbage>>>"), None);
     }
 
     // ── Hyprland focus source ──────────────────────────────────────────
